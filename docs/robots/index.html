@@ -187,7 +187,7 @@ limitations under the License.
 
     <div id="victoryOverlay">
         <h1 class="font-bold">🎉 VICTORY! 🎉</h1>
-        <p class="text-xl">All required robots are in the victory area!</p>
+        <p id="victoryMessage" class="text-xl">All required robots are in the victory area!</p>
         <button id="victoryButton">Continue Watching</button>
     </div>
 
@@ -317,6 +317,7 @@ limitations under the License.
 
             <div class="bg-gray-800 p-6 rounded-lg shadow-lg">
                 <div id="fpsIndicator" class="text-right text-xs text-gray-400 mb-2">FPS: --</div>
+                <div id="cargoProgress" class="hidden mb-3 rounded-lg border border-amber-500/50 bg-amber-950/30 px-3 py-2 text-amber-200 text-sm font-semibold" aria-live="polite"></div>
                 <div id="error_div" style="white-space: pre"
                     class="mb-2 p-2.5 rounded text-sm font-mono bg-black/30 text-gray-300 empty:hidden"></div>
                 <div id="memory_div"
@@ -354,6 +355,8 @@ limitations under the License.
                                 <option value="Level10.json">Level 10</option>
                                 <option value="Level11.json">Level 11</option>
                                 <option value="Level12.json">Level 12</option>
+                                <option value="Level14.json">Level 14 — Broken Network (3 Boxes)</option>
+                                <option value="Level15.json">Level 15 — Operation Bridge (3 Robots)</option>
                             </select>
                             <button id="loadLevelButton"
                                 class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-4 rounded-lg transition-colors">
@@ -400,6 +403,21 @@ limitations under the License.
                 <br> &nbsp;• <code>clock</code>: The current simulation time tick, for time-based logic.
                 <br> &nbsp;• <code>radar</code>: An array of sensor pings around the robot.
                 <br> &nbsp;• <code>forward_distance</code>, <code>forward_object</code>, <code>forward_label</code>
+                <br> &nbsp;• Portals: <code>desire.shoot_portal: 1</code> fires on a 0→1 transition;
+                radar identifies <code>object: "portal"</code> and reports
+                <code>portal_active</code>, <code>through_object</code> and <code>through_distance</code>.
+                <code>sensor.self.portal_gun_color</code> identifies the equipped portal gun.
+                <br> &nbsp;• <code>sensor.landmarks</code>: 360° line-of-sight bearings of beacons,
+                boxes, portals, and goal areas (up to 230px); <code>sensor.mission.boxes</code>
+                reports cargo completion. <code>sensor.self.heading</code>,
+                <code>last_portal_exit</code> and <code>in_goal_zone</code> support navigation.
+                <br> &nbsp;• Cargo levels: radar reports <code>object: "box"</code>.
+                Boxes are picked up automatically when close; <code>self.carrying_box</code>
+                is the carried box name or an empty string. <code>self.boxes_delivered</code> /
+                <code>self.boxes_total</code> report progress. <code>delivery_zone</code>
+                provides the nearest active drop zone's <code>angle</code> and <code>distance</code>.
+                Enter the zone to deliver automatically; optionally use
+                <code>desire: {drop_box: true}</code> to leave a box outside the zone.
             </p>
 
             <textarea id="robotProgram"></textarea>
@@ -430,6 +448,8 @@ limitations under the License.
                         <option value="sling3.l">Sling</option>
                         <option value="custom_clock.l">Custom Clock</option>
                         <option value="searcher7.l">Labyrinth Walkers</option>
+                        <option value="portal_preset.l">Broken Network (Level 14)</option>
+                        <option value="portal_guns.l">Operation Bridge (Level 15)</option>
                     </select>
                     <button id="loadDemoButton"
                         class="w-full bg-teal-600 hover:bg-teal-700 text-white font-bold py-2 px-4 rounded-lg transition-colors">
@@ -458,6 +478,10 @@ limitations under the License.
     <script type="module">
         import * as l from "./logica_lib.js";
         import * as brain from "./logica_brain.js";
+        import { PortalSystem, PORTAL_COLORS } from "./portal_system.js";
+        import { transformThroughPortal, traceWallRay } from "./portal_geometry.js";
+        import { trackLandmark } from "./navigation_control.js?v=9";
+        import { getCargoBoxes, getCargoProgress, boxesVictoryComplete, getNearestDeliveryZone, updateCargoInteractions } from "./cargo_mechanics.js";
 
         // *** JSON Handling from Lib ***
         const jsonReplacer = (key, value) => {
@@ -473,6 +497,10 @@ limitations under the License.
         const fpsIndicator = document.getElementById('fpsIndicator');
         const restartButton = document.getElementById('restartButton');
         let loadedLevelData = null;
+        let portalSystem = null;
+        let simulationEpoch = 0;
+        let animationGeneration = 0;
+        let thinkingLoopStarted = false;
 
         // --- Setup ---
         const canvas = document.getElementById('simCanvas');
@@ -487,6 +515,8 @@ limitations under the License.
         const loaderText = document.getElementById('loader-text');
         const victoryOverlay = document.getElementById('victoryOverlay');
         const victoryButton = document.getElementById('victoryButton');
+        const victoryMessage = document.getElementById('victoryMessage');
+        const cargoProgress = document.getElementById('cargoProgress');
         const levelSelect = document.getElementById('levelSelect');
         const loadLevelButton = document.getElementById('loadLevelButton');
         const demoProgramSelect = document.getElementById('demoProgramSelect');
@@ -839,6 +869,7 @@ RobotJson(robot_name:, desire: RecordAsJson(desire), memory:) :-
                 { name: "Delta", x: 120, y: 120, left_track_offset: 0, right_track_offset: 0, angle: 0, color: '#c5c55e', memory: '', lastDesire: { left_engine: 0, right_engine: 0 } }
             ];
             bodies = [];
+            updateCargoProgressLabel();
             updateCameraFollowOptions();
         }
 
@@ -876,10 +907,12 @@ Robot(robot_name:, desire:, memory: "I am") :-
         // --- Labyrinth Functions ---
 
         function isPath(x, y) {
-            if (x < 0 || x >= LABYRINTH_WIDTH || y < 0 || y >= LABYRINTH_HEIGHT) {
+            if (!Number.isFinite(x) || !Number.isFinite(y) ||
+                x < 0 || x >= LABYRINTH_WIDTH || y < 0 || y >= LABYRINTH_HEIGHT) {
                 return false;
             }
-            return grid[y][x] === 0;
+            // Positions are continuous pixel coordinates; grid indices are integers.
+            return grid[Math.floor(y)]?.[Math.floor(x)] === 0;
         }
 
         function updateOffScreenCanvas() {
@@ -933,6 +966,7 @@ Robot(robot_name:, desire:, memory: "I am") :-
         // --- Labyrinth Data Processing ---
         function processLabyrinthData(data) {
             try {
+                ++simulationEpoch;
                 loadedLevelData = JSON.parse(JSON.stringify(data));
                 restartButton.disabled = false;
                 restartButton.classList.remove('opacity-50', 'cursor-not-allowed');
@@ -970,7 +1004,11 @@ Robot(robot_name:, desire:, memory: "I am") :-
                         can_charge: (r.can_charge && r.has_battery) || false,
                         battery_capacity: r.battery_capacity || 0,
                         battery_consumption_rate: r.battery_consumption_rate || 0,
-                        battery_level: r.battery_capacity || 0
+                        battery_level: r.battery_capacity || 0,
+                        carrying_box: null,
+                        portal_gun: r.portal_gun || "",
+                        lastShotSignal: false,
+                        lastShot: {status:"none"}
                     });
                 });
                 console.log("Robots loaded:", robots);
@@ -980,7 +1018,12 @@ Robot(robot_name:, desire:, memory: "I am") :-
                         bodies.push({
                             ...b,
                             body_type: "beacon",
-                            charging_station: b.charging_station == true
+                            charging_station: b.charging_station === true && b.is_box !== true,
+                            is_box: b.is_box === true,
+                            box_state: "ground",
+                            carried_by: null,
+                            delivered_zone: null,
+                            pickup_blocked_by: null
                         });
                     });
                 }
@@ -996,7 +1039,8 @@ Robot(robot_name:, desire:, memory: "I am") :-
                             body_type: "area",
                             visitors: new Set(),
                             is_active: !isSwitch || (hasOff && !hasOn),
-                            impenetrable: a.impenetrable === true
+                            impenetrable: a.impenetrable === true,
+                            box_drop_zone: a.box_drop_zone === true
                         });
                     });
                 }
@@ -1005,10 +1049,16 @@ Robot(robot_name:, desire:, memory: "I am") :-
                 updateCameraFollowOptions();
 
                 grid = newGrid;
+                const guns = robots.map(r => r.portal_gun).filter(Boolean);
+                if (guns.some(c => !["blue", "orange"].includes(c)) || new Set(guns).size !== guns.length)
+                    throw new Error('A level may have only one blue gun and one orange gun.');
+                portalSystem = new PortalSystem(grid, data.portals || []);
                 updateOffScreenCanvas();
 
                 victoryAchieved = false;
                 victoryOverlay.style.display = 'none';
+                victoryMessage.textContent = 'All required robots are in the victory area!';
+                updateCargoProgressLabel();
 
                 drawSimulation();
                 console.log('Labyrinth loaded successfully!');
@@ -1048,7 +1098,9 @@ Robot(robot_name:, desire:, memory: "I am") :-
             errorDiv.innerHTML = '';
 
             try {
-                const response = await fetch(url);
+                // Reference programs/levels are edited frequently during tests;
+                // do not reuse a cached version from a previous archive.
+                const response = await fetch(url, {cache: 'no-store'});
                 if (!response.ok) {
                     throw new Error(`HTTP error! Status: ${response.status} - ${response.statusText}`);
                 }
@@ -1074,7 +1126,9 @@ Robot(robot_name:, desire:, memory: "I am") :-
             errorDiv.innerHTML = '';
 
             try {
-                const response = await fetch(url);
+                // Reference programs/levels are edited frequently during tests;
+                // do not reuse a cached version from a previous archive.
+                const response = await fetch(url, {cache: 'no-store'});
                 if (!response.ok) {
                     throw new Error(`HTTP error! Status: ${response.status} - ${response.statusText}`);
                 }
@@ -1160,10 +1214,12 @@ Robot(robot_name:, desire:, memory: "I am") :-
             }
         }
 
-        function rayCast(startX, startY, angle, maxDist, selfRobotName, allRobots) {
+        function rayCastRaw(startX, startY, angle, maxDist, selfRobotName, allRobots) {
             const cosA = Math.cos(angle);
             const sinA = Math.sin(angle);
             const robotHitRadius = ROBOT_BODY_HEIGHT / 2;
+            const nearbyBodies = bodies.filter(b =>
+                Math.hypot(b.x-startX,b.y-startY) <= maxDist + (b.radius || 12));
 
             for (let d = 1; d < maxDist; d++) {
                 const checkX = startX + cosA * d;
@@ -1192,13 +1248,13 @@ Robot(robot_name:, desire:, memory: "I am") :-
                 }
 
                 // 3. Check bodies (Beacons and Impenetrable Areas)
-                for (const body of bodies) {
+                for (const body of nearbyBodies) {
                     const dist = Math.hypot(checkX - body.x, checkY - body.y);
 
                     if (body.body_type === 'beacon') {
+                        if (body.is_box && body.box_state !== 'ground') continue;
                         if (dist < BEACON_HIT_RADIUS) {
-
-                            return { distance: d, object: 'beacon', label: body.name};
+                            return { distance: d, object: body.is_box ? 'box' : 'beacon', label: body.name };
                         }
                     } else if (body.body_type === 'area') {
                         // Check if it's an active, solid area
@@ -1214,6 +1270,90 @@ Robot(robot_name:, desire:, memory: "I am") :-
             }
             // 4. No hit
             return { distance: maxDist, object: 'none', label: 'nothing' };
+        }
+
+        // Portal rays retain the portal as the nearest object while reporting
+        // what is visible after exactly one traversal (shots never recurse).
+        function rayCast(startX, startY, angle, maxDist, selfRobotName, allRobots) {
+            const ordinary = rayCastRaw(startX, startY, angle, maxDist, selfRobotName, allRobots);
+            const empty = {portal_color:'', portal_active:false,
+                through_object:'none', through_label:'', through_distance:-1};
+            if (!portalSystem) return {...ordinary, ...empty};
+            const origin = {x:startX,y:startY};
+            const direction = {x:Math.cos(angle),y:Math.sin(angle)};
+            const hit = portalSystem.findRayHit(origin,direction,maxDist);
+            if (!hit || hit.distance > ordinary.distance + 0.51) return {...ordinary,...empty};
+            const active = portalSystem.isActive(hit.portal.color);
+            const result = {...empty, distance:hit.distance,object:'portal',
+                label:hit.portal.color,portal_color:hit.portal.color,portal_active:active};
+            if (active && maxDist-hit.distance>1) {
+                const other=portalSystem.getPairedPortal(hit.portal.color);
+                const through=transformThroughPortal(hit.portal,other,hit,direction,1.5);
+                const remaining=maxDist-hit.distance-1.5;
+                if (remaining>1) {
+                    const detected=rayCastRaw(through.x,through.y,through.angle,
+                        remaining,selfRobotName,allRobots);
+                    result.through_object=detected.object;
+                    result.through_label=detected.label;
+                    result.through_distance=hit.distance+1.5+detected.distance;
+                }
+            }
+            return result;
+        }
+
+        // 360-degree optical landmarks for map-based reference programs.
+        // Only line-of-sight entities within the sensor range are returned.
+        // Positions and full map are NOT disclosed to the robot.
+        function calculateLandmarks(robot) {
+            const entries = [];
+            for (const b of bodies) {
+                if (b.body_type === 'beacon' && (!b.is_box || b.box_state === 'ground')) {
+                    entries.push({label:b.name,object:b.is_box ? 'box' : 'beacon',x:b.x,y:b.y,active:false});
+                } else if (b.body_type === 'area' && (b.box_drop_zone || (b.victory_robots?.length || 0) > 0)) {
+                    entries.push({label:b.name,object:'zone',x:b.x,y:b.y,active:true});
+                }
+            }
+            // Other robots are observable goals, not predefined waypoints.
+            // A gun-equipped robot can find a teammate by sight, even after
+            // the teammate's initial position is changed in the level editor.
+            for (const teammate of robots) {
+                if (teammate.name !== robot.name) {
+                    entries.push({label:teammate.name,object:'robot',
+                        x:teammate.x,y:teammate.y,active:true});
+                }
+            }
+            if (portalSystem) {
+                for (const portal of portalSystem.getPortals()) {
+                    const face = portal.segments[Math.floor(portal.segments.length / 2)];
+                    const midpoint = portal.points[Math.floor(portal.points.length / 2)] || {x:portal.x,y:portal.y};
+                    const first = portal.segments[0];
+                    const normal = face?.normal || first?.normal || {x:portal.normal_x,y:portal.normal_y};
+                    entries.push({label:portal.color === 'blue' ? 'BlueGate' : 'OrangeGate',
+                        object:'portal',x:portal.x+normal.x*1.5,y:portal.y+normal.y*1.5,
+                        aimX:portal.x-normal.x*12,aimY:portal.y-normal.y*12,
+                        active:portalSystem.isActive(portal.color)});
+                }
+            }
+            const visible = [];
+            for (const point of entries) {
+                const dx=point.x-robot.x, dy=point.y-robot.y;
+                const distance=Math.hypot(dx,dy);
+                if (distance > 230) continue;
+                if (distance > .1) {
+                    const wall=traceWallRay(grid,{x:robot.x,y:robot.y},
+                        {x:dx/distance,y:dy/distance});
+                    if (wall && wall.distance < distance-.8) continue;
+                }
+                // Aim slightly *through* a portal instead of stopping at its face;
+                // visibility is still checked against the actual surface point.
+                const aimDX=(point.aimX ?? point.x)-robot.x;
+                const aimDY=(point.aimY ?? point.y)-robot.y;
+                const absolute=Math.atan2(aimDY,aimDX);
+                const relative=Math.atan2(Math.sin(absolute-robot.angle),Math.cos(absolute-robot.angle));
+                visible.push({label:point.label,object:point.object,angle:-relative,
+                    distance:Math.hypot(aimDX,aimDY),portal_active:point.active});
+            }
+            return visible;
         }
 
         function calculateSensors(robot, allRobots, t) {
@@ -1238,21 +1378,64 @@ Robot(robot_name:, desire:, memory: "I am") :-
                     angle: -(pingAngle - robot.angle), // Store relative angle
                     distance: result.distance,
                     object: result.object,
-                    label: result.label
+                    label: result.label,
+                    portal_color: result.portal_color,
+                    portal_active: result.portal_active,
+                    through_object: result.through_object,
+                    through_label: result.through_label,
+                    through_distance: result.through_distance
                 });
             }
 
-            // 3. Return the full sensor object
+            // 3. Cargo-specific sensor data, without changing normal beacon pings.
+            const cargo = getCargoProgress(bodies);
+            const zone = getNearestDeliveryZone(robot, bodies);
+            const zoneAngle = zone ? Math.atan2(zone.y - robot.y, zone.x - robot.x) - robot.angle : 0;
+            const normalizedZoneAngle = Math.atan2(Math.sin(zoneAngle), Math.cos(zoneAngle));
+
+            const landmarks=calculateLandmarks(robot);
+            const missionBoxes=getCargoBoxes(bodies).map(b=>({name:b.name,delivered:b.box_state==='delivered'}));
+            const inGoalZone=bodies.some(b=>b.body_type==='area' &&
+                b.victory_robots?.includes(robot.name) &&
+                Math.hypot(b.x-robot.x,b.y-robot.y)<b.radius-4);
+
+            // 4. Return the full sensor object
             return {
                 forward_distance: forwardResult.distance,
                 forward_object: forwardResult.object, // <-- NEW
-                forward_label: forwardResult.label,   // <-- NEW
+                forward_label: forwardResult.label,
+                forward_portal_color: forwardResult.portal_color,
+                forward_portal_active: forwardResult.portal_active,
+                forward_through_object: forwardResult.through_object,
+                forward_through_label: forwardResult.through_label,
+                forward_through_distance: forwardResult.through_distance,
                 radar: radar,
+                landmarks: landmarks,
+                mission: {boxes:missionBoxes,portal_pair_active:!!(portalSystem && portalSystem.isActive('blue'))},
+                delivery_zone: {
+                    name: zone ? zone.name : '',
+                    distance: zone ? Math.hypot(zone.x - robot.x, zone.y - robot.y) : -1,
+                    angle: -normalizedZoneAngle
+                },
                 self: {
                 can_charge: robot.can_charge,
                 has_battery: robot.has_battery,
                 battery_level: robot.battery_level,
-                battery_capacity: robot.battery_capacity
+                battery_capacity: robot.battery_capacity,
+                carrying_box: robot.carrying_box || '',
+                heading: robot.angle,
+                last_portal_exit: robot.last_portal_exit || '',
+                portal_cross_count: robot.portal_cross_count || 0,
+                navigation_blocked_target: robot.navigationBlocked?.frames > 0 ? robot.navigationBlocked.label : '',
+                navigation_locked_target: robot.navigation?.label || '',
+                in_goal_zone: inGoalZone,
+                portal_gun_color: robot.portal_gun || '',
+                own_portal_exists: !!(portalSystem && portalSystem.getPortal(robot.portal_gun)),
+                paired_portal_exists: !!(portalSystem && portalSystem.getPairedPortal(robot.portal_gun)),
+                last_shot_success: !!(robot.lastShot && robot.lastShot.success),
+                last_shot_status: robot.lastShot?.status || 'none',
+                boxes_delivered: cargo.delivered,
+                boxes_total: cargo.total
             },
                 clock: t
             };
@@ -1280,13 +1463,40 @@ Robot(robot_name:, desire:, memory: "I am") :-
             const newX = robot.x + vAvg * Math.cos(newAngle);
             const newY = robot.y + vAvg * Math.sin(newAngle);
 
-            const gridX = Math.floor(newX);
-            const gridY = Math.floor(newY);
-
+            const previous = {x:robot.x,y:robot.y};
+            // Interpret motion against the portal surface before the ordinary
+            // point-based wall collision can stop the robot.
+            if (portalSystem) {
+                robot.angle = newAngle;
+                const jump = portalSystem.tryTeleport(robot,previous,{x:newX,y:newY},
+                    (x,y,entity,exitAngle) => {
+                        if (!portalSystem.canOccupy(x,y,7)) return true;
+                        const cargo = getCargoBoxes(bodies).find(b=>b.carried_by===entity.name);
+                        return !!cargo && !portalSystem.canOccupy(
+                            x+17*Math.cos(exitAngle),y+17*Math.sin(exitAngle),6);
+                    });
+                if (jump?.success) {
+                    robot.last_portal_exit=jump.exit;
+                    robot.portal_cross_count=(robot.portal_cross_count || 0)+1;
+                    const carried = getCargoBoxes(bodies).find(b=>b.carried_by===robot.name);
+                    if (carried) {carried.x=robot.x; carried.y=robot.y;}
+                    robot.left_track_offset -= vLeft;
+                    robot.right_track_offset -= vRight;
+                    return;
+                }
+                if (jump?.status==='blocked_exit') return;
+            }
             robot.left_track_offset -= vLeft; // Use the clamped value
             robot.right_track_offset -= vRight; // Use the clamped value
 
-            if (gridX >= 0 && gridX < LABYRINTH_WIDTH && gridY >= 0 && gridY < LABYRINTH_HEIGHT && grid[gridY][gridX] === 1) {
+            // Out-of-bounds and walls are both blocked; never let a robot
+            // escape beyond the grid when steering toward a distant marker.
+            if (!isPath(newX, newY)) {
+                // Slide along a solid face rather than freezing both axes. This
+                // allows the portal approach controller to correct a small
+                // lateral aiming error while touching a wall.
+                if (isPath(newX, robot.y)) robot.x = newX;
+                if (isPath(robot.x, newY)) robot.y = newY;
                 robot.angle = newAngle;
             } else {
                 robot.x = newX;
@@ -1376,8 +1586,28 @@ Robot(robot_name:, desire:, memory: "I am") :-
             });
         }
 
+        function updateCargoProgressLabel() {
+            const progress = getCargoProgress(bodies);
+            cargoProgress.classList.toggle('hidden', !(progress.total && progress.hasDeliveryZone));
+            if (progress.total && progress.hasDeliveryZone) {
+                const carrying = robots.filter(robot => robot.carrying_box).length;
+                cargoProgress.textContent = `📦 Boxes delivered: ${progress.delivered}/${progress.total}` +
+                    (carrying ? ` · Carried: ${carrying}` : '');
+            }
+        }
+
         function checkVictoryConditions() {
             if (victoryAchieved) return;
+
+            // Cargo levels have their own victory rule; robot locations are irrelevant.
+            const cargo = getCargoProgress(bodies);
+            if (cargo.hasDeliveryZone && cargo.total > 0) {
+                if (boxesVictoryComplete(bodies)) {
+                    victoryMessage.textContent = `All ${cargo.total} boxes delivered to the zone!`;
+                    triggerVictory();
+                }
+                return;
+            }
 
             const victoryAreas = bodies.filter(b =>
                 b.body_type === 'area' &&
@@ -1414,6 +1644,19 @@ Robot(robot_name:, desire:, memory: "I am") :-
             victoryAchieved = true;
             toggleSimulation(true);
             victoryOverlay.style.display = 'flex';
+        }
+
+        function drawPortals() {
+            if (!portalSystem) return;
+            for (const portal of portalSystem.getPortals()) {
+                ctx.save();
+                ctx.lineCap='round';ctx.lineJoin='round';
+                ctx.strokeStyle=PORTAL_COLORS[portal.color];ctx.lineWidth=5;
+                ctx.shadowColor=PORTAL_COLORS[portal.color];ctx.shadowBlur=10;
+                ctx.beginPath();
+                portal.points.forEach((p,i)=>i ? ctx.lineTo(p.x,p.y) : ctx.moveTo(p.x,p.y));
+                ctx.stroke();ctx.restore();
+            }
         }
 
         function drawRobots() {
@@ -1496,11 +1739,14 @@ Robot(robot_name:, desire:, memory: "I am") :-
                         if (ping.object === 'wall') {
                             ctx.fillStyle = 'rgba(255, 100, 100, 0.7)'; // Translucent red
                             ctx.fillRect(endX - 2, endY - 2, 4, 4);
+                        } else if (ping.object === 'portal') {
+                            ctx.fillStyle = PORTAL_COLORS[ping.portal_color];
+                            ctx.fillRect(endX-3,endY-3,6,6);
                         } else if (ping.object === 'robot') {
                             ctx.fillStyle = 'rgba(100, 100, 255, 0.7)'; // Translucent blue
                             ctx.fillRect(endX - 2, endY - 2, 4, 4);
-                        } else if (ping.object === 'beacon') {
-                            ctx.fillStyle = 'rgba(255, 255, 100, 0.7)'; // Translucent yellow
+                        } else if (ping.object === 'beacon' || ping.object === 'box') {
+                            ctx.fillStyle = ping.object === 'box' ? '#e8ac63' : 'rgba(255, 255, 100, 0.7)'; // Translucent yellow
                             ctx.fillRect(endX - 2, endY - 2, 4, 4);
                         }
                     });
@@ -1534,12 +1780,46 @@ Robot(robot_name:, desire:, memory: "I am") :-
             ctx.font = '10px sans-serif';
             ctx.textAlign = 'left';
             ctx.fillText(area.name, area.x + area.radius + 3, area.y + 4);
+            if (area.box_drop_zone) {
+                ctx.fillStyle = '#ffe2a2';
+                ctx.font = 'bold 17px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.fillText('📦', area.x, area.y - area.radius + 23);
+            }
+        }
+
+        function drawCargoBox(box, x = box.x, y = box.y) {
+            ctx.save();
+            ctx.translate(x, y);
+            ctx.fillStyle = '#b77933';
+            ctx.strokeStyle = '#533014';
+            ctx.lineWidth = 2;
+            ctx.fillRect(-8, -8, 16, 16);
+            ctx.strokeRect(-8, -8, 16, 16);
+            ctx.strokeStyle = '#f8d493';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(-5, -5);
+            ctx.lineTo(5, 5);
+            ctx.moveTo(5, -5);
+            ctx.lineTo(-5, 5);
+            ctx.stroke();
+            ctx.fillStyle = '#fff4cc';
+            ctx.font = '10px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText(box.name, 0, -13);
+            ctx.restore();
         }
 
         function drawBeacon(beacon) {
+            if (beacon.is_box) {
+                if (beacon.box_state === 'ground' || beacon.box_state === 'delivered') {
+                    drawCargoBox(beacon);
+                }
+                return;
+            }
             ctx.save();
             ctx.translate(beacon.x, beacon.y);
-            console.log(beacon.name, "charging_station:", beacon.charging_station);
             // Calculate pulse
             const pulse = (Math.sin(global_time * 0.05) + 1) / 2;
             const outerRadius = 8 + pulse * 4;
@@ -1591,13 +1871,9 @@ Robot(robot_name:, desire:, memory: "I am") :-
 
 
         function drawBodies() {
-            bodies.forEach(body => {
-                if (body.body_type === "beacon") {
-                    drawBeacon(body);
-                } else if (body.body_type === "area") {
-                    drawArea(body);
-                }
-            });
+            // Areas first; boxes on top so delivered crates remain visible.
+            bodies.filter(body => body.body_type === 'area').forEach(drawArea);
+            bodies.filter(body => body.body_type === 'beacon').forEach(drawBeacon);
         }
 
         async function thinkingLoop() {
@@ -1623,13 +1899,19 @@ Robot(robot_name:, desire:, memory: "I am") :-
                     robot_name: r.name,
                     sensor: r.sensor
                 }));
+                // Bind an asynchronous SQL result to the portal state which
+                // produced it, rather than assuming it is still current.
+                const queryCrossCounts = new Map(sensors_data.map(
+                    row => [row.robot_name,row.sensor?.self?.portal_cross_count || 0]));
 
                 const memory_data = robots.map(r => ({
                     robot_name: r.name,
                     memory: r.memory
                 }));
 
+                const epoch = simulationEpoch;
                 const result = await brain.Desire(sensors_data, memory_data);
+                if (!isSimulating || epoch !== simulationEpoch) return;
                 const desires = result.desires;
                 const memories = result.memories;
 
@@ -1642,13 +1924,32 @@ Robot(robot_name:, desire:, memory: "I am") :-
                         robot.memory = new_memory;
                     }
 
+                    robot.lastDesirePortalCrossCount=queryCrossCounts.get(robot.name);
                     if (new_desire) {
                         robot.lastDesire = new_desire;
                     } else {
                         robot.lastDesire = { left_engine: 0, right_engine: 0 };
                     }
 
-                    memoryDiv.innerHTML += '<div><span class="font-semibold text-green-300">' + robot.name + ':</span> ' + (robot.memory ? robot.memory : '<span class="opacity-50 italic">empty</span>') + '</div>';
+                    // An edge-triggered command: 0->1 fires exactly once.
+                    const shoot = new_desire?.shoot_portal === 1 || new_desire?.shoot_portal === true;
+                    if (shoot && !robot.lastShotSignal && portalSystem) {
+                        robot.lastShot = portalSystem.shoot(robot,[...robots,...bodies]);
+                    }
+                    robot.lastShotSignal = shoot;
+
+                    const navigation = robot.navigation;
+                    const steeringLabel = navigation?.label || '-';
+                    const steeringLandmark = robot.sensor?.landmarks?.find(
+                        item => item.label === steeringLabel);
+                    const steeringRange = steeringLandmark
+                        ? steeringLandmark.distance.toFixed(1) + 'px' : 'not visible';
+                    const blockedLabel = robot.navigationBlocked?.label || '-';
+                    memoryDiv.innerHTML += '<div><span class="font-semibold text-green-300">' + robot.name +
+                        ':</span> ' + (robot.memory ? robot.memory : '<span class="opacity-50 italic">empty</span>') +
+                        '<div class="text-xs text-slate-400">Planner: ' +
+                        (new_desire?.target_label || '-') + ' / Steering: ' + steeringLabel +
+                        ' (' + steeringRange + ') / Blocked: ' + blockedLabel + '</div></div>';
                 });
 
             } catch (e) {
@@ -1675,7 +1976,6 @@ Robot(robot_name:, desire:, memory: "I am") :-
 
             // --- Main loop through every robot ---
             robots.forEach(robot => {
-                robot.sensor = calculateSensors(robot, robots, global_time);
 
                 // --- Handle battery logic ONLY if the robot has a battery ---
                 if (robot.has_battery) {
@@ -1716,13 +2016,19 @@ Robot(robot_name:, desire:, memory: "I am") :-
                 // =============================================================
                 // === FIX: These calls are now correctly INSIDE the forEach loop ===
                 // =============================================================
-                updateRobotPhysics(robot, robot.lastDesire);
+                // Logica decides the waypoint; steer to it with fresh sensor data
+                // each frame, independently of DuckDB query latency.
+                updateRobotPhysics(robot, trackLandmark(robot.lastDesire, robot.sensor, robot));
                 handleAreaCollisions(robot);
 
             }); // --- The `robots.forEach` loop correctly ends here ---
 
             // --- These calls are correctly OUTSIDE the loop ---
+            // Observe the completed world instead of a mixture of pre-/post-move positions.
+            robots.forEach(robot => {robot.sensor = calculateSensors(robot,robots,global_time);});
             updateAreaStates();
+            updateCargoInteractions(robots, bodies);
+            updateCargoProgressLabel();
             updateAreaVisits();
             checkVictoryConditions();
         }
@@ -1766,15 +2072,24 @@ Robot(robot_name:, desire:, memory: "I am") :-
             }
 
             drawLabyrinth();
+            drawPortals();
             drawBodies();
             drawRobots();
+            // Carried cargo follows the robot and is not a radar obstacle.
+            getCargoBoxes(bodies).forEach(box => {
+                if (box.box_state !== 'carried') return;
+                const robot = robots.find(robot => robot.name === box.carried_by);
+                if (robot) {
+                    drawCargoBox(box, robot.x + 17 * Math.cos(robot.angle), robot.y + 17 * Math.sin(robot.angle));
+                }
+            });
             drawHoverInfo();
 
             ctx.restore();
         }
 
-        function livingLoop() {
-            if (!isSimulating) {
+        function livingLoop(generation) {
+            if (!isSimulating || generation!==animationGeneration) {
                 return;
             }
 
@@ -1789,7 +2104,7 @@ Robot(robot_name:, desire:, memory: "I am") :-
             updateWorldState();
             drawSimulation();
 
-            requestAnimationFrame(livingLoop);
+            requestAnimationFrame(()=>livingLoop(generation));
         }
 
         function toggleSimulation(forceStop = false) {
@@ -1819,10 +2134,16 @@ Robot(robot_name:, desire:, memory: "I am") :-
                 // miniBtn.classList.remove('bg-green-600', 'hover:bg-green-700', 'border-green-500/50');
                 // miniBtn.classList.add('bg-red-600', 'hover:bg-red-700', 'border-red-500/50');
 
-                requestAnimationFrame(livingLoop);
-                thinkingLoop();
+                const generation=++animationGeneration;
+                requestAnimationFrame(()=>livingLoop(generation));
+                if (!thinkingLoopStarted) {
+                    thinkingLoopStarted = true;
+                    thinkingLoop();
+                }
 
             } else {
+                ++animationGeneration;
+                ++simulationEpoch;
                 // Big Button
                 simToggle.textContent = 'Start Simulation';
                 simToggle.classList.add('bg-green-600', 'hover:bg-green-700');
@@ -1841,6 +2162,7 @@ Robot(robot_name:, desire:, memory: "I am") :-
             // 1. Stop simulation if running
             toggleSimulation(true);
             global_time = 0;
+            ++simulationEpoch;
 
             // 2. If we have loaded level data, re-process it to restore initial state
             if (loadedLevelData) {
@@ -1851,6 +2173,7 @@ Robot(robot_name:, desire:, memory: "I am") :-
                 // Fallback for the default hardcoded level if no JSON was loaded
                 createDefaultLabyrinth();
                 resetRobots();
+                portalSystem = new PortalSystem(grid);
                 drawSimulation();
                 console.log("Default level restarted.");
             }
@@ -2149,12 +2472,18 @@ Robot(robot_name:, desire:, memory: "I am") :-
                         ctx.stroke();
 
                         // If it hit a wall, draw the dot (walls don't have unique IDs/Sprites)
+                        if (ping.object === 'portal') {
+                            ctx.fillStyle = PORTAL_COLORS[ping.portal_color] || '#ffffff';
+                            ctx.fillRect(endX - 4,endY - 4,8,8);
+                            ctx.fillStyle='#ffffff';ctx.font='9px sans-serif';
+                            ctx.fillText(ping.portal_active ? 'PORTAL' : 'INACTIVE',endX+6,endY-4);
+                        }
                         if (ping.object === 'wall') {
                             ctx.fillStyle = '#f87171'; // Red
                             ctx.fillRect(endX - 2, endY - 2, 4, 4);
                         }
                         // If it's a known object, store it for the "True Relative" pass
-                        else if (ping.object === 'beacon' || ping.object === 'robot') {
+                        else if (ping.object === 'beacon' || ping.object === 'box' || ping.object === 'robot') {
                             detectedObjects.add(ping.label);
                         }
                     });
@@ -2206,7 +2535,9 @@ Robot(robot_name:, desire:, memory: "I am") :-
 
                         // --- DRAW THE TARGET ---
 
-                        if (type === 'beacon') {
+                        if (type === 'beacon' && target.is_box) {
+                            drawCargoBox(target, 0, 0);
+                        } else if (type === 'beacon') {
                             // Draw Beacon (Pulse effect omitted for static clarity)
                             ctx.beginPath();
                             ctx.arc(0, 0, 8, 0, Math.PI * 2);
@@ -2264,6 +2595,7 @@ Robot(robot_name:, desire:, memory: "I am") :-
 
                 createDefaultLabyrinth();
                 resetRobots();
+                portalSystem = new PortalSystem(grid);
                 drawSimulation();
 
                 // --- Enable restart for default level ---

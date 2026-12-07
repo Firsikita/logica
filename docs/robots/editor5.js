@@ -14,6 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License. */
 
 
+import {buildBoundary, buildPortalGeometry, portalsOverlap, PORTAL_WIDTH} from './portal_geometry.js';
+import {PORTAL_COLORS} from './portal_system.js';
+
 // --- Setup ---
 const canvas = document.getElementById('editorCanvas');
 const ctx = canvas.getContext('2d');
@@ -34,6 +37,9 @@ const editTitle = document.getElementById('editTitle');
 const editName = document.getElementById('editName');
 const editColor = document.getElementById('editColor');
 const editColorRow = document.getElementById('editColorRow');
+const editPortalGunRow = document.getElementById('editPortalGunRow');
+const editPortalGun = document.getElementById('editPortalGun');
+const editPortalInfoRow = document.getElementById('editPortalInfoRow');
 const saveEdit = document.getElementById('saveEdit');
 const deleteEdit = document.getElementById('deleteEdit');
 const closeEdit = document.getElementById('closeEdit');
@@ -60,6 +66,10 @@ const editImpenetrableRow = document.getElementById('editImpenetrableRow');
 const editImpenetrable = document.getElementById('editImpenetrable');
 const editChargingStationRow = document.getElementById('editChargingStationRow');
 const editChargingStation = document.getElementById('editChargingStation');
+const editCargoBoxRow = document.getElementById('editCargoBoxRow');
+const editCargoBox = document.getElementById('editCargoBox');
+const editDeliveryZoneRow = document.getElementById('editDeliveryZoneRow');
+const editDeliveryZone = document.getElementById('editDeliveryZone');
 const hasBatteryRow = document.getElementById('hasBatteryRow');
 const hasBatteryToggle = document.getElementById('hasBatteryToggle');
 const canChargeRow = document.getElementById('canChargeRow');
@@ -97,6 +107,7 @@ let isDraggingAngle = false;
 let grid;    // 2D array [y][x]
 let robots;  // Array of {x, y, name, color, angle (in RADIANS)}
 let beacons; // Array of {x, y, name}
+let portals = []; // Two optional preset wall portals
 let areas;   // MODIFIED: Array of {x, y, name, color, radius, victory_robots, on_beacon, off_beacon, sticky_switch}
 let imageData; // 1D array for canvas pixels
 
@@ -148,7 +159,8 @@ function resetLabyrinth(newWidth, newHeight) {
     // Clear all objects
     robots = [];
     beacons = [];
-    areas = []; 
+    areas = [];
+    portals = [];
 
     // Update resize modal placeholders
     resizeWidth.value = LABYRINTH_WIDTH;
@@ -227,6 +239,11 @@ function drawObjects() {
         
         ctx.restore(); // Resets globalAlpha
         
+        if (area.box_drop_zone) {
+            ctx.fillStyle = '#f8d493';
+            ctx.font = 'bold 13px sans-serif';
+            ctx.fillText('📦', area.x - 8, area.y + 4);
+        }
         // Draw name
         ctx.fillStyle = area.color;
         ctx.font = '10px sans-serif';
@@ -270,6 +287,17 @@ function drawObjects() {
 
     // Draw Beacons
     beacons.forEach(beacon => {
+        if (beacon.is_box) {
+            ctx.fillStyle = '#b77933';
+            ctx.strokeStyle = '#f8d493';
+            ctx.lineWidth = 2;
+            ctx.fillRect(beacon.x - 7, beacon.y - 7, 14, 14);
+            ctx.strokeRect(beacon.x - 7, beacon.y - 7, 14, 14);
+            ctx.fillStyle = '#fff4cc';
+            ctx.font = '10px sans-serif';
+            ctx.fillText(beacon.name, beacon.x + 10, beacon.y + 4);
+            return;
+        }
         ctx.strokeStyle = BEACON_COLOR;
         ctx.lineWidth = 2;
         
@@ -287,9 +315,25 @@ function drawObjects() {
     });
 }
 
+function drawPortals() {
+    if (!portals.length) return;
+    const boundary=buildBoundary(grid);
+    portals.forEach(p=>{
+        const shape=buildPortalGeometry(grid,p,boundary);
+        ctx.save();
+        ctx.strokeStyle=shape ? PORTAL_COLORS[p.color] : '#ef4444';
+        ctx.lineWidth=5;ctx.lineJoin='round';ctx.lineCap='round';
+        ctx.beginPath();
+        if (shape) shape.points.forEach((point,i)=>i?ctx.lineTo(point.x,point.y):ctx.moveTo(point.x,point.y));
+        else {ctx.moveTo(p.x-6,p.y-6);ctx.lineTo(p.x+6,p.y+6);ctx.moveTo(p.x+6,p.y-6);ctx.lineTo(p.x-6,p.y+6);}
+        ctx.stroke();ctx.restore();
+    });
+}
+
 function redrawAll() {
     drawGrid();
     drawObjects();
+    drawPortals();
 }
 
 function handleDraw(event) {
@@ -307,7 +351,20 @@ function handleDraw(event) {
 }
 
 // Find if a click hit an object
+function editorPointSegmentDistance(x,y,a,b) {
+    const dx=b.x-a.x,dy=b.y-a.y,len2=dx*dx+dy*dy;
+    const t=len2 ? Math.max(0,Math.min(1,((x-a.x)*dx+(y-a.y)*dy)/len2)) : 0;
+    return Math.hypot(x-a.x-t*dx,y-a.y-t*dy);
+}
+
 function findClickedObject(x, y) {
+    // Portal is a wall edge, not a circular floor object.
+    const boundary=portals.length ? buildBoundary(grid) : null;
+    for(let i=portals.length-1;i>=0;i--) {
+        const shape=buildPortalGeometry(grid,portals[i],boundary);
+        if(shape && shape.segments.some(s=>editorPointSegmentDistance(x,y,s.a,s.b)<9))
+            return {type:'portal',index:i};
+    }
     // Check robots first (reverse loop to hit top ones)
     for (let i = robots.length - 1; i >= 0; i--) {
         const robot = robots[i];
@@ -343,13 +400,36 @@ function handlePlaceObject(mouseX, mouseY) {
     let newIndex = -1;
     let newType = null;
 
-    if (currentTool === 2) { // Place Robot
+    if (currentTool===6 || currentTool===7) {
+        const color=currentTool===6?'blue':'orange';
+        const boundary=buildBoundary(grid);
+        let nearest=null;
+        for(const face of boundary.edges) {
+            const d=editorPointSegmentDistance(mouseX,mouseY,face.a,face.b);
+            if(d<=12 && (!nearest || d<nearest.d)) nearest={face,d};
+        }
+        if(!nearest) {customAlert('Click within 12 pixels of an exposed wall surface.');return;}
+        const face=nearest.face;
+        const x=Math.max(Math.min(mouseX,Math.max(face.a.x,face.b.x)),Math.min(face.a.x,face.b.x));
+        const y=Math.max(Math.min(mouseY,Math.max(face.a.y,face.b.y)),Math.min(face.a.y,face.b.y));
+        const candidate={id:`portal-${color}`,color,x,y,normal_x:face.nx,normal_y:face.ny,width:PORTAL_WIDTH};
+        const geometry=buildPortalGeometry(grid,candidate,boundary);
+        const other=portals.find(p=>p.color!==color);
+        const otherShape=other&&buildPortalGeometry(grid,other,boundary);
+        if(!geometry || (other&&(!otherShape || portalsOverlap(geometry,otherShape)))) {
+            customAlert('Not enough valid wall space, or this portal overlaps the other one.');return;
+        }
+        portals=portals.filter(p=>p.color!==color);
+        newIndex=portals.push(candidate)-1;
+        newType='portal';
+    } else if (currentTool === 2) { // Place Robot
         const newRobot = { 
             x: mouseX, 
             y: mouseY, 
             name: "Anon", 
             color: "#BBBBBB", 
             angle: 0,
+            portal_gun: '',
             has_battery: false,         // Default is false
             can_charge: false,
             battery_consumption_rate: DEFAULT_BATTERY_CONSUMPTION_RATE,     // Default value
@@ -359,7 +439,7 @@ function handlePlaceObject(mouseX, mouseY) {
         newType = 'robot';
     } else if (currentTool === 3) { // Place Beacon
         beacons_placed += 1;
-        const newBeacon = { x: mouseX, y: mouseY, name: "B" + beacons_placed, charging_station: false};
+        const newBeacon = { x: mouseX, y: mouseY, name: "B" + beacons_placed, charging_station: false, is_box: false };
         newIndex = beacons.push(newBeacon) - 1;
         newType = 'beacon';
     } else if (currentTool === 4) { // Place Area
@@ -374,7 +454,8 @@ function handlePlaceObject(mouseX, mouseY) {
             off_beacon: "",     // Default empty string
             sticky_switch: false, // Default false
             // --- *** 2. ADDED IMPENETRABLE DEFAULT *** ---
-            impenetrable: false
+            impenetrable: false,
+            box_drop_zone: false
         };
         newIndex = areas.push(newArea) - 1;
         newType = 'area';
@@ -433,11 +514,17 @@ function openEditPanel(type, index) {
     // --- *** 3. HIDE IMPENETRABLE ROW BY DEFAULT *** ---
     editImpenetrableRow.style.display = 'none';
     editChargingStationRow.style.display = 'none';
+    editPortalGunRow.style.display = 'none';
+    editPortalInfoRow.style.display = 'none';
+    editCargoBoxRow.style.display = 'none';
+    editDeliveryZoneRow.style.display = 'none';
     
     if (type === 'robot') {
         const obj = robots[index];
         const angleDeg = (obj.angle || 0) * 180 / Math.PI;
         editTitle.textContent = "Edit Robot";
+        editPortalGunRow.style.display = 'flex';
+        editPortalGun.value = obj.portal_gun || '';
         editName.value = obj.name;
         editColor.value = obj.color;
         editAngle.value = Math.round(angleDeg);
@@ -463,14 +550,21 @@ function openEditPanel(type, index) {
         batteryConsumptionRow.style.display = robotHasBattery ? 'flex' : 'none';
         batteryCapacityRow.style.display = robotHasBattery ? 'flex' : 'none';
         canChargeRow.style.display = robotHasBattery ? 'flex' : 'none';
+    } else if (type === 'portal') {
+        editTitle.textContent='Edit Portal';
+        const portal=portals[index];
+        editName.value=portal.color==='blue'?'Blue Portal':'Orange Portal';
+        editPortalInfoRow.style.display='flex';
     } else if (type === 'beacon') {
         const obj = beacons[index];
-        editTitle.textContent = "Edit Beacon Modified";
+        editTitle.textContent = "Edit Beacon / Cargo Box";
         editName.value = obj.name;
         // Show the charging station toggle
         editChargingStationRow.style.display = 'flex';
         // Use `?? true` to default to checked for old beacons without this property
         editChargingStation.checked = obj.charging_station ?? false;
+        editCargoBoxRow.style.display = 'flex';
+        editCargoBox.checked = obj.is_box === true;
         // All optional rows remain hidden
     } else if (type === 'area') {
         const obj = areas[index];
@@ -483,6 +577,7 @@ function openEditPanel(type, index) {
         editStickySwitch.checked = obj.sticky_switch;
         // --- *** 3. SET CHECKBOX STATE *** ---
         editImpenetrable.checked = obj.impenetrable;
+        editDeliveryZone.checked = obj.box_drop_zone === true;
 
         // Populate beacon dropdowns for 'on_beacon' and 'off_beacon'
         populateBeaconDropdowns(obj.on_beacon, obj.off_beacon);
@@ -496,6 +591,7 @@ function openEditPanel(type, index) {
         editStickySwitchRow.style.display = 'flex';
         // --- *** 3. SHOW IMPENETRABLE ROW *** ---
         editImpenetrableRow.style.display = 'flex';
+        editDeliveryZoneRow.style.display = 'flex';
     }
     editModal.style.display = 'flex'; // Show the modal
 }
@@ -608,7 +704,12 @@ function saveObjectChanges() {
     }
 
     if (selectedObjectType === 'robot') {
+        const gun = editPortalGun.value;
+        if (gun && robots.some((r,i)=>i!==selectedObjectIndex && r.portal_gun===gun)) {
+            customAlert('Only one '+gun+' portal gun is allowed in a level.');return;
+        }
         const robot = robots[selectedObjectIndex];
+        robot.portal_gun = gun;
         robot.name = newName;
         robot.color = editColor.value;
         robot.angle = parseInt(editAngle.value, 10) * Math.PI / 180;
@@ -627,7 +728,8 @@ function saveObjectChanges() {
     } else if (selectedObjectType === 'beacon') {
         const beacon = beacons[selectedObjectIndex];
         beacon.name = newName;
-        beacon.charging_station = editChargingStation.checked;
+        beacon.is_box = editCargoBox.checked;
+        beacon.charging_station = editChargingStation.checked && !beacon.is_box;
     } else if (selectedObjectType === 'area') {
         const area = areas[selectedObjectIndex];
         area.name = newName;
@@ -640,6 +742,7 @@ function saveObjectChanges() {
         area.sticky_switch = editStickySwitch.checked;
         // --- *** 4. SAVE IMPENETRABLE STATE *** ---
         area.impenetrable = editImpenetrable.checked;
+        area.box_drop_zone = editDeliveryZone.checked;
     }
 
     editModal.style.display = 'none';
@@ -664,6 +767,8 @@ function deleteObject() {
         });
     } else if (selectedObjectType === 'area') {
         areas.splice(selectedObjectIndex, 1);
+    } else if (selectedObjectType === 'portal') {
+        portals.splice(selectedObjectIndex, 1);
     }
 
     selectedObjectIndex = -1;
@@ -689,10 +794,12 @@ downloadButton.addEventListener('click', () => {
         has_battery: r.has_battery,
         can_charge: r.can_charge,
         battery_consumption_rate: r.battery_consumption_rate,
-        battery_capacity: r.battery_capacity
+        battery_capacity: r.battery_capacity,
+        portal_gun: r.portal_gun || ''
     }));
     const beaconsExport = beacons.map(b => ({
-        x: b.x, y: b.y, name: b.name, charging_station: b.charging_station
+        x: b.x, y: b.y, name: b.name, charging_station: b.charging_station, is_box: b.is_box === true,
+        navigation_marker: b.navigation_marker === true
     }));
     const areasExport = areas.map(a => ({
         x: a.x, y: a.y, name: a.name, color: a.color, radius: a.radius,
@@ -701,7 +808,8 @@ downloadButton.addEventListener('click', () => {
         off_beacon: a.off_beacon,
         sticky_switch: a.sticky_switch,
         // --- *** 5. EXPORT IMPENETRABLE STATE *** ---
-        impenetrable: a.impenetrable
+        impenetrable: a.impenetrable,
+        box_drop_zone: a.box_drop_zone === true
     }));
 
 
@@ -711,9 +819,21 @@ downloadButton.addEventListener('click', () => {
         walls: wallsString,
         robots: robotsExport,
         beacons: beaconsExport,
-        areas: areasExport
+        areas: areasExport,
+        portals: portals
     };
 
+    // Never export a broken portal after walls were repainted.
+    const boundary=buildBoundary(grid);
+    const shapes=portals.map(p=>buildPortalGeometry(grid,p,boundary));
+    if (shapes.some(p=>!p) || (shapes.length===2 && portalsOverlap(shapes[0],shapes[1]))) {
+        customAlert('The portals no longer fit on the modified walls. Relocate them before saving.');
+        return;
+    }
+    const guns=robots.map(r=>r.portal_gun).filter(Boolean);
+    if (guns.some(c=>!['blue','orange'].includes(c)) || new Set(guns).size!==guns.length) {
+        customAlert('At most one blue gun and one orange gun are permitted.');return;
+    }
     const filename = 'labyrinth.json';
     const jsonStr = JSON.stringify(data, null, 2);
     
@@ -755,9 +875,16 @@ fileInput.addEventListener('change', (event) => {
 
             // Load robots
             robots = data.robots || [];
+            portals = data.portals || [];
+            const boundary=buildBoundary(grid);
+            const shapes=portals.map(p=>buildPortalGeometry(grid,p,boundary));
+            if(portals.length>2 || new Set(portals.map(p=>p.color)).size!==portals.length ||
+                shapes.some(p=>!p) || (shapes.length===2&&portalsOverlap(shapes[0],shapes[1])))
+                throw new Error('Invalid preset portal placement in JSON.');
             // Ensure angles are numbers (sometimes load as strings from JSON)
             robots.forEach(r => {
                 r.angle = parseFloat(r.angle || 0);
+                r.portal_gun = r.portal_gun || '';
                 // Set defaults if properties are missing from the loaded file
                 r.has_battery = r.has_battery ?? false;
                 r.can_charge = r.can_charge ?? false;
@@ -773,6 +900,8 @@ fileInput.addEventListener('change', (event) => {
                 if (b.charging_station === undefined) {
                     b.charging_station = false;
                 }
+                b.is_box = b.is_box === true;
+                if (b.is_box) b.charging_station = false;
             });
 
             // Load areas
@@ -787,6 +916,7 @@ fileInput.addEventListener('change', (event) => {
                 a.sticky_switch = a.sticky_switch === true; // Ensure boolean
                 // --- *** 6. LOAD IMPENETRABLE (defaulting to false) *** ---
                 a.impenetrable = a.impenetrable === true; // Ensure boolean
+                a.box_drop_zone = a.box_drop_zone === true;
             });
 
             redrawAll();
@@ -812,7 +942,7 @@ canvas.addEventListener('mousedown', (e) => {
         isDrawing = true;
         applyBrush(mouseX, mouseY);
         redrawAll();
-    } else if (currentTool >= 2 && currentTool <= 4) { // Place Object (Robot, Beacon, Area)
+    } else if ((currentTool >= 2 && currentTool <= 4) || currentTool === 6 || currentTool === 7) { // Objects and portals
         handlePlaceObject(mouseX, mouseY);
     } else if (currentTool === 5) { // Selection / Edit
         const clicked = findClickedObject(mouseX, mouseY);
@@ -836,7 +966,7 @@ brushSlider.addEventListener('input', (e) => {
 
 toolMode.addEventListener('change', (e) => {
     currentTool = parseInt(e.target.value, 10);
-    canvas.style.cursor = (currentTool <= 1) ? 'crosshair' : 'default';
+    canvas.style.cursor = (currentTool <= 1 || currentTool >=6) ? 'crosshair' : 'default';
 });
 
 // Edit Modal Buttons

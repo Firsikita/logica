@@ -361,6 +361,8 @@ limitations under the License.
                     <option value="3">Place Beacon</option>
                     <option value="4">Place Area</option>
                     <option value="5">Selection / Edit</option>
+                    <option value="6">Place Blue Portal</option>
+                    <option value="7">Place Orange Portal</option>
                 </select>
             </div>
 
@@ -394,6 +396,17 @@ limitations under the License.
             <div class="edit-row" id="angleEditorRow" style="display: none;">
                 <canvas id="angleEditor" width="100" height="100"></canvas>
             </div>
+            <div class="edit-row" id="editPortalGunRow" style="display: none;">
+                <label for="editPortalGun">Portal Gun:</label>
+                <select id="editPortalGun">
+                    <option value="">None</option>
+                    <option value="blue">Blue (one robot)</option>
+                    <option value="orange">Orange (one robot)</option>
+                </select>
+            </div>
+            <div class="edit-row" id="editPortalInfoRow" style="display:none;">
+                <span>Portal follows the wall. To move it, delete and place a new one.</span>
+            </div>
             <div class="edit-row" id="editRadiusRow" style="display: none;">
                 <label for="editRadius">Radius:</label>
                 <input type="number" id="editRadius" min="1" value="50">
@@ -414,6 +427,14 @@ limitations under the License.
             <div class="edit-row" id="editOffBeaconRow" style="display: none;">
                 <label for="editOffBeacon">Off Beacon:</label>
                 <select id="editOffBeacon"></select>
+            </div>
+            <div class="edit-row" id="editCargoBoxRow" style="display: none;">
+                <label for="editCargoBox">Cargo Box (pickup):</label>
+                <input type="checkbox" id="editCargoBox">
+            </div>
+            <div class="edit-row" id="editDeliveryZoneRow" style="display: none;">
+                <label for="editDeliveryZone">Box Delivery Zone:</label>
+                <input type="checkbox" id="editDeliveryZone">
             </div>
             <div class="edit-row" id="editChargingStationRow" style="display: none;">
                 <label for="editChargingStation">Charging Station:</label>
@@ -483,6 +504,6 @@ limitations under the License.
         </div>
     </div>
 
-    <script src="editor5.js"></script>
+    <script type="module" src="editor5.js"></script>
 </body>
 </html>
